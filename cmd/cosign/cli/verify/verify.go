@@ -62,33 +62,48 @@ type VerifyCommand struct {
 	MaxWorkers                   int
 }
 
-// Exec runs the verification command
-func (c *VerifyCommand) Exec(ctx context.Context, images []string) (err error) {
+// Exec runs the verification command.
+func (c *VerifyCommand) Exec(ctx context.Context, images []string) error {
+	_, err := c.VerifyArtifacts(ctx, images)
+	return err
+}
+
+// VerifyArtifacts verifies every artifact in images and returns one result per
+// input, in input order. Every supplied artifact is processed even if earlier
+// artifacts fail, so the returned results always describe the conclusion for
+// each input.
+//
+// The returned error is non-nil if any artifact failed. When a single artifact
+// is supplied the error is the underlying verification error, preserving the
+// existing behavior; with multiple artifacts it is a *VerificationErrors that
+// unwraps to the individual failures.
+func (c *VerifyCommand) VerifyArtifacts(ctx context.Context, images []string) ([]VerificationResult, error) {
 	if len(images) == 0 {
-		return flag.ErrHelp
+		return nil, flag.ErrHelp
 	}
 
 	// key and cert identity are mutually exclusive
 	if options.NOf(c.KeyRef, c.CertIdentity, c.CertIdentityRegexp) > 1 {
-		return &options.KeyAndIdentityParseError{}
+		return nil, &options.KeyAndIdentityParseError{}
 	}
 
 	// key and security key are mutually exclusive
 	if options.NOf(c.KeyRef, c.Sk) > 1 {
-		return &options.PubKeyParseError{}
+		return nil, &options.PubKeyParseError{}
 	}
 
 	var identities []cosign.Identity
+	var err error
 	if c.KeyRef == "" && !c.Sk {
 		identities, err = c.Identities()
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
 
 	ociremoteOpts, err := c.ClientOpts(ctx)
 	if err != nil {
-		return fmt.Errorf("constructing client options: %w", err)
+		return nil, fmt.Errorf("constructing client options: %w", err)
 	}
 	if c.AllowHTTPRegistry || c.AllowInsecure {
 		c.NameOptions = append(c.NameOptions, name.Insecure)
@@ -115,7 +130,7 @@ func (c *VerifyCommand) Exec(ctx context.Context, images []string) (err error) {
 	vOfflineKey := verifyOfflineWithKey(c.KeyRef, c.Sk, co)
 	err = SetTrustedMaterial(c.TrustedRootPath, vOfflineKey, co)
 	if err != nil {
-		return fmt.Errorf("setting trusted material: %w", err)
+		return nil, fmt.Errorf("setting trusted material: %w", err)
 	}
 
 	if c.CheckClaims {
@@ -127,50 +142,71 @@ func (c *VerifyCommand) Exec(ctx context.Context, images []string) (err error) {
 	var closeSV func()
 	co.SigVerifier, closeSV, err = LoadVerifierFromKey(ctx, c.KeyRef, c.Slot, c.Sk)
 	if err != nil {
-		return fmt.Errorf("loading verifier from key opts: %w", err)
+		return nil, fmt.Errorf("loading verifier from key opts: %w", err)
 	}
 	defer closeSV()
 
 	fulcioVerified := (co.SigVerifier == nil)
 
+	// Verify every supplied artifact, collecting one result per input. A failure
+	// for one artifact is recorded in its own result instead of aborting the
+	// remaining artifacts, so that every input keeps its verification
+	// conclusion and failure reason.
+	results := make([]VerificationResult, 0, len(images))
 	for _, img := range images {
-		var verified []oci.Signature
-		var bundleVerified bool
-		var displayName string
+		results = append(results, c.verifyArtifact(ctx, img, co, fulcioVerified))
+	}
 
-		if c.LocalImage {
-			verified, bundleVerified, err = cosign.VerifyLocalImageAttestations(ctx, img, co)
-			if err != nil {
-				return err
-			}
-			displayName = img
-		} else {
-			ref, err := name.ParseReference(img, c.NameOptions...)
-			if err != nil {
-				return fmt.Errorf("parsing reference: %w", err)
-			}
+	printSummary(ctx, "Verification", results)
 
-			// OCI bundle always contains attestation
-			verified, bundleVerified, err = cosign.VerifyImageAttestations(ctx, ref, co, c.NameOptions...)
-			if err != nil {
-				return err
-			}
-			displayName = ref.Name()
-		}
+	return results, verificationError(results)
+}
 
-		verifiedOutput, err := transformOutput(verified, displayName)
+// verifyArtifact verifies a single artifact and prints its verification output.
+// Failures are reported through the returned result rather than aborting the
+// caller's loop, and all derived state (output transformation) is local to this
+// artifact so one artifact's processing cannot affect another's.
+func (c *VerifyCommand) verifyArtifact(ctx context.Context, img string, co *cosign.CheckOpts, fulcioVerified bool) VerificationResult {
+	var verified []oci.Signature
+	var bundleVerified bool
+	var err error
+	displayName := img
+
+	if c.LocalImage {
+		verified, bundleVerified, err = cosign.VerifyLocalImageAttestations(ctx, img, co)
 		if err != nil {
-			return err
+			return VerificationResult{Reference: displayName, Err: err}
 		}
-		if len(verifiedOutput) > 0 {
-			PrintVerificationHeader(ctx, displayName, co, bundleVerified, fulcioVerified)
-			PrintVerification(ctx, verifiedOutput, c.Output)
-		} else {
-			return fmt.Errorf("no matching signatures exist")
+	} else {
+		ref, err := name.ParseReference(img, c.NameOptions...)
+		if err != nil {
+			return VerificationResult{Reference: img, Err: fmt.Errorf("parsing reference: %w", err)}
+		}
+		displayName = ref.Name()
+
+		// OCI bundle always contains attestation
+		verified, bundleVerified, err = cosign.VerifyImageAttestations(ctx, ref, co, c.NameOptions...)
+		if err != nil {
+			return VerificationResult{Reference: displayName, Err: err}
 		}
 	}
 
-	return nil
+	verifiedOutput, err := transformOutput(verified, displayName)
+	if err != nil {
+		return VerificationResult{Reference: displayName, Err: err}
+	}
+	if len(verifiedOutput) == 0 {
+		return VerificationResult{Reference: displayName, Err: fmt.Errorf("no matching signatures exist")}
+	}
+
+	PrintVerificationHeader(ctx, displayName, co, bundleVerified, fulcioVerified)
+	PrintVerification(ctx, verifiedOutput, c.Output)
+
+	return VerificationResult{
+		Reference:      displayName,
+		Verified:       verified,
+		BundleVerified: bundleVerified,
+	}
 }
 
 func transformOutput(verified []oci.Signature, name string) (verifiedOutput []oci.Signature, err error) {
