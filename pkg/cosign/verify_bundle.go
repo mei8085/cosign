@@ -17,7 +17,10 @@ package cosign
 
 import (
 	"context"
+	"encoding/hex"
 
+	"github.com/sigstore/sigstore-go/pkg/root"
+	"github.com/sigstore/sigstore-go/pkg/tlog"
 	"github.com/sigstore/sigstore-go/pkg/verify"
 )
 
@@ -42,19 +45,28 @@ func VerifyNewBundle(_ context.Context, co *CheckOpts, artifactPolicyOption veri
 	return verifier.Verify(bundle, verify.NewPolicy(artifactPolicyOption, policyOptions...))
 }
 
-// rekorV2Bundle checks if a bundle contains only Rekor v2 entries, and if so, mandates that
-// a signed timestamp is provided when verifying a certificate. Unlike Rekor v1, Rekor v2 does
-// not provide timestamps, and so when verifying a short-lived certificates, users either explicitly
-// need to specify --use-signed-timestamps, or we'll opportunistically set it here.
-// This check does nothing if users skip transparency log verification or provide a key, since
-// a trusted timestamp is unneeded.
-// If a bundle were to contain both a Rekor v1 and Rekor v2 entry, but with trust material that
-// will only successfully verify the Rekor v1 entry, this would cause a verification failure.
-// Therefore, if we have a mixed bundle, we will do nothing and require that the user explicitly
-// opt in to checking for signed timestamps.
-// There is one edge case that isn't handled - A bundle with a Rekor v2 entry with a certificate
-// that should be validated using the current time rather than a provided timestamp. If someone runs
-// into this, we can add a flag like --use-current-time.
+// rekorV2Bundle checks which time evidence in a bundle can actually be trusted
+// to establish the signing time, and mandates that a signed timestamp is
+// provided when no verifiable transparency log integrated time is available.
+// Unlike Rekor v1, Rekor v2 does not provide timestamps, and so when verifying
+// short-lived certificates, users either explicitly need to specify
+// --use-signed-timestamps, or we'll opportunistically set it here.
+// This check does nothing if users skip transparency log verification or
+// provide a key, since a trusted timestamp is unneeded.
+// An integrated time is only treated as usable time evidence when the
+// configured trust root can verify the log entry carrying it. A bundle may
+// carry multiple log entries, and a claimed integrated time from a log the
+// trust root cannot verify is not trusted time evidence: it must neither
+// suppress the signed timestamp requirement nor otherwise influence the
+// selection. Evaluating every entry independently of its position keeps the
+// conclusion unchanged no matter how the entries are ordered within the
+// bundle. When no entry yields a trusted integrated time and no signed
+// timestamp verifies either, verification fails, explicitly rejecting
+// material that cannot support the signature's validity.
+// There is one edge case that isn't handled - A bundle with a Rekor v2 entry
+// with a certificate that should be validated using the current time rather
+// than a provided timestamp. If someone runs into this, we can add a flag
+// like --use-current-time.
 func rekorV2Bundle(bundle verify.SignedEntity, co *CheckOpts) error {
 	// Without a transparency log entry, users will need to opt in to verifying timestamps.
 	// With a key, there's no need for timestamps.
@@ -70,7 +82,12 @@ func rekorV2Bundle(bundle verify.SignedEntity, co *CheckOpts) error {
 		// Rekor v2 entries do not specify an integrated time
 		if logEntry.IntegratedTime().IsZero() {
 			hasRekorV2 = true
-		} else {
+			continue
+		}
+		// Only count the integrated time if the trust root can verify the
+		// entry claiming it. Untrusted time claims do not participate in
+		// selecting the time evidence.
+		if trustedIntegratedTime(logEntry, co.TrustedMaterial) {
 			hasRekorV1 = true
 		}
 	}
@@ -78,4 +95,18 @@ func rekorV2Bundle(bundle verify.SignedEntity, co *CheckOpts) error {
 		co.UseSignedTimestamps = true
 	}
 	return nil
+}
+
+// trustedIntegratedTime reports whether the trusted material can verify the
+// log entry carrying an integrated time, mirroring the check sigstore-go
+// performs before admitting an entry's integrated time as time evidence.
+// Without trusted material no such determination can be made, so the claim is
+// taken at face value to preserve the previous behavior; verification fails
+// later regardless when no trusted material is configured.
+func trustedIntegratedTime(entry *tlog.Entry, tm root.TrustedMaterial) bool {
+	if tm == nil {
+		return true
+	}
+	_, ok := tm.RekorLogs()[hex.EncodeToString([]byte(entry.LogKeyID()))]
+	return ok
 }

@@ -741,6 +741,17 @@ func (m *mockSignedEntity) TlogEntries() ([]*tlog.Entry, error) {
 	return m.tlogEntries, nil
 }
 
+// rekorLogsTrustedMaterial stubs the transparency log keys of a trust root,
+// letting a test control which log entries rekorV2Bundle considers verifiable.
+type rekorLogsTrustedMaterial struct {
+	root.TrustedMaterial
+	logs map[string]*root.TransparencyLog
+}
+
+func (m *rekorLogsTrustedMaterial) RekorLogs() map[string]*root.TransparencyLog {
+	return m.logs
+}
+
 type mockVerifierForBundle struct{}
 
 func (m *mockVerifierForBundle) PublicKey(_ ...signature.PublicKeyOption) (crypto.PublicKey, error) {
@@ -845,9 +856,52 @@ func TestVerifyNewBundleConcurrentNoDataRace(t *testing.T) {
 	wg.Wait()
 }
 
+// TestVerifyNewBundleDoesNotMutateCheckOpts ensures that selecting the time
+// evidence for one bundle never changes the caller's CheckOpts, so a CheckOpts
+// shared across bundles keeps the caller's original policy for the others.
+func TestVerifyNewBundleDoesNotMutateCheckOpts(t *testing.T) {
+	virtualSigstore, err := ca.NewVirtualSigstore()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	artifact := []byte("artifact")
+	digest := sha256.Sum256(artifact)
+	digestHex := hex.EncodeToString(digest[:])
+	statement := []byte(fmt.Sprintf(`{"_type":"https://in-toto.io/Statement/v0.1","predicateType":"https://example.com/predicateType","subject":[{"name":"subject","digest":{"sha256":"%s"}}],"predicate":{}}`, digestHex))
+	attestation, err := virtualSigstore.Attest("foo@example.com", "example issuer", statement)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A Rekor v2-only bundle makes rekorV2Bundle require signed timestamps.
+	bundle := &rekorV2Entity{SignedEntity: attestation, entries: []*tlog.Entry{makeTlogEntry(t, 0)}}
+
+	co := &CheckOpts{
+		Identities:      []Identity{{Issuer: "example issuer", Subject: "foo@example.com"}},
+		IgnoreSCT:       true,
+		TrustedMaterial: virtualSigstore,
+	}
+	// Verification against the synthetic tlog entry is expected to fail; the
+	// test only asserts the caller's CheckOpts is left untouched.
+	_, _ = VerifyNewBundle(context.Background(), co, verify.WithArtifact(bytes.NewReader(artifact)), bundle)
+	assert.False(t, co.UseSignedTimestamps, "VerifyNewBundle must not mutate the caller's CheckOpts")
+}
+
 func TestRekorV2Bundle(t *testing.T) {
 	rekorV1Entry := makeTlogEntry(t, 1234567890)
 	rekorV2Entry := makeTlogEntry(t, 0)
+
+	// makeTlogEntry uses []byte("ignored") as the log key ID. A trust root
+	// containing that key can verify the entry's integrated time; any other
+	// trust root cannot.
+	trustedKey := hex.EncodeToString([]byte("ignored"))
+	trustingMaterial := &rekorLogsTrustedMaterial{
+		logs: map[string]*root.TransparencyLog{trustedKey: {}},
+	}
+	untrustingMaterial := &rekorLogsTrustedMaterial{
+		logs: map[string]*root.TransparencyLog{},
+	}
 
 	tests := []struct {
 		name                        string
@@ -896,6 +950,46 @@ func TestRekorV2Bundle(t *testing.T) {
 			},
 			entries:                     []*tlog.Entry{rekorV1Entry},
 			expectedUseSignedTimestamps: true,
+		},
+		{
+			name: "Mixed entries, Rekor v1 entry from trusted log",
+			co: &CheckOpts{
+				TrustedMaterial: trustingMaterial,
+			},
+			entries:                     []*tlog.Entry{rekorV1Entry, rekorV2Entry},
+			expectedUseSignedTimestamps: false,
+		},
+		{
+			name: "Mixed entries, Rekor v1 entry from untrusted log",
+			co: &CheckOpts{
+				TrustedMaterial: untrustingMaterial,
+			},
+			entries:                     []*tlog.Entry{rekorV1Entry, rekorV2Entry},
+			expectedUseSignedTimestamps: true,
+		},
+		{
+			name: "Mixed entries reversed, Rekor v1 entry from untrusted log",
+			co: &CheckOpts{
+				TrustedMaterial: untrustingMaterial,
+			},
+			entries:                     []*tlog.Entry{rekorV2Entry, rekorV1Entry},
+			expectedUseSignedTimestamps: true,
+		},
+		{
+			name: "Rekor v1 entry from untrusted log without Rekor v2 entry",
+			co: &CheckOpts{
+				TrustedMaterial: untrustingMaterial,
+			},
+			entries:                     []*tlog.Entry{rekorV1Entry},
+			expectedUseSignedTimestamps: false,
+		},
+		{
+			name: "Rekor v1 entry from trusted log",
+			co: &CheckOpts{
+				TrustedMaterial: trustingMaterial,
+			},
+			entries:                     []*tlog.Entry{rekorV1Entry},
+			expectedUseSignedTimestamps: false,
 		},
 	}
 
