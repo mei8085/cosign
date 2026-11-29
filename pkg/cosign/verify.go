@@ -182,28 +182,55 @@ func (v *verifyTrustedMaterial) PublicKeyVerifier(hint string) (root.TimeConstra
 	return v.keyTrustedMaterial.PublicKeyVerifier(hint)
 }
 
-// verificationOptions returns the verification options for verifying with sigstore-go.
-func (co *CheckOpts) verificationOptions() (trustedMaterial root.TrustedMaterial, verifierOptions []verify.VerifierOption, policyOptions []verify.PolicyOption, err error) {
-	if co.TrustedMaterial == nil && co.SigVerifier == nil {
-		return nil, nil, nil, fmt.Errorf("a trusted root is required for identity-based verification")
-	}
+// keyOnlyTrustedMaterial builds trust material that resolves every key hint to
+// the explicitly provided public-key verifier.
+func (co *CheckOpts) keyOnlyTrustedMaterial() root.TrustedMaterial {
+	newExpiringKey := root.NewExpiringKey(co.SigVerifier, time.Time{}, time.Time{})
+	return root.NewTrustedPublicKeyMaterial(func(_ string) (root.TimeConstrainedVerifier, error) {
+		return newExpiringKey, nil
+	})
+}
 
+// wrapKeyMaterial layers an explicitly provided public-key verifier on top of
+// an already frozen trust-material snapshot. When verification is key-based,
+// the key is the caller-supplied trust anchor and must be just as isolated per
+// call as the snapshot beneath it.
+func (co *CheckOpts) wrapKeyMaterial(snapshot root.TrustedMaterial) root.TrustedMaterial {
+	if co.SigVerifier == nil {
+		return snapshot
+	}
+	if snapshot == nil {
+		// Key-only verification with no trusted root: the key is the sole anchor.
+		return co.keyOnlyTrustedMaterial()
+	}
+	return &verifyTrustedMaterial{
+		TrustedMaterial:    snapshot,
+		keyTrustedMaterial: co.keyOnlyTrustedMaterial(),
+	}
+}
+
+// verificationPolicyOptions builds the sigstore-go verifier and policy options
+// from this CheckOpts. It deliberately does not construct or return trust
+// material: trust material is frozen and validated separately per verification
+// call so that no network-default or shared configuration can influence an
+// offline conclusion.
+func (co *CheckOpts) verificationPolicyOptions() (verifierOptions []verify.VerifierOption, policyOptions []verify.PolicyOption, err error) {
 	policyOptions = make([]verify.PolicyOption, 0)
 
 	if len(co.Identities) > 0 {
 		var sanMatcher verify.SubjectAlternativeNameMatcher
 		var issuerMatcher verify.IssuerMatcher
 		if len(co.Identities) > 1 {
-			return nil, nil, nil, fmt.Errorf("unsupported: multiple identities are not supported at this time")
+			return nil, nil, fmt.Errorf("unsupported: multiple identities are not supported at this time")
 		}
 		sanMatcher, err = verify.NewSANMatcher(co.Identities[0].Subject, co.Identities[0].SubjectRegExp)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, err
 		}
 
 		issuerMatcher, err = verify.NewIssuerMatcher(co.Identities[0].Issuer, co.Identities[0].IssuerRegExp)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, err
 		}
 
 		extensions := certificate.Extensions{
@@ -216,23 +243,16 @@ func (co *CheckOpts) verificationOptions() (trustedMaterial root.TrustedMaterial
 
 		certificateIdentities, err := verify.NewCertificateIdentity(sanMatcher, issuerMatcher, extensions)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, err
 		}
 		policyOptions = []verify.PolicyOption{verify.WithCertificateIdentity(certificateIdentities)}
 	}
-
-	// Wrap TrustedMaterial
-	vTrustedMaterial := &verifyTrustedMaterial{TrustedMaterial: co.TrustedMaterial}
 
 	verifierOptions = make([]verify.VerifierOption, 0)
 
 	if co.SigVerifier != nil {
 		// We are verifying with a public key
 		policyOptions = append(policyOptions, verify.WithKey())
-		newExpiringKey := root.NewExpiringKey(co.SigVerifier, time.Time{}, time.Time{})
-		vTrustedMaterial.keyTrustedMaterial = root.NewTrustedPublicKeyMaterial(func(_ string) (root.TimeConstrainedVerifier, error) {
-			return newExpiringKey, nil
-		})
 	} else { //nolint:gocritic
 		// We are verifying with a certificate
 		if !co.IgnoreSCT {
@@ -266,7 +286,29 @@ func (co *CheckOpts) verificationOptions() (trustedMaterial root.TrustedMaterial
 		}
 	}
 
-	return vTrustedMaterial, verifierOptions, policyOptions, nil
+	return verifierOptions, policyOptions, nil
+}
+
+// materialRequirements inspects the resolved verifier options and signing mode
+// to determine which components of the explicit trust material the policy will
+// actually exercise. This drives the up-front sufficiency check.
+func materialRequirements(co *CheckOpts) offlineMaterialRequirements {
+	req := offlineMaterialRequirements{}
+	if co.SigVerifier == nil {
+		// Certificate-based verification always needs a Fulcio anchor to build
+		// the chain, regardless of how the observation time is established.
+		req.certificate = true
+		if !co.IgnoreSCT {
+			req.certificateCT = true
+		}
+	}
+	if !co.IgnoreTlog {
+		req.transparency = true
+	}
+	if co.UseSignedTimestamps {
+		req.signedTime = true
+	}
+	return req
 }
 
 // CheckCertificatePolicy checks that the certificate subject and issuer match

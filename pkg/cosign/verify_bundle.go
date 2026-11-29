@@ -31,10 +31,30 @@ func VerifyNewBundle(_ context.Context, co *CheckOpts, artifactPolicyOption veri
 	if err := rekorV2Bundle(bundle, &coCopy); err != nil {
 		return nil, err
 	}
-	trustedMaterial, verifierOptions, policyOptions, err := coCopy.verificationOptions()
+
+	// Derive the verifier and policy options from this call's configuration
+	// before touching the trust material, so the preflight check reflects the
+	// exact verification strategy that will be enforced.
+	verifierOptions, policyOptions, err := coCopy.verificationPolicyOptions()
 	if err != nil {
 		return nil, err
 	}
+
+	// Verify exclusively against the trust material explicitly supplied for
+	// this call. Snapshotting it makes the verification immune to background
+	// TUF refreshes of a live trusted root and to sibling bundles sharing the
+	// same *CheckOpts; the bundle's own certificate chain remains untrusted
+	// evidence and can never serve as a trust anchor.
+	snapshot := snapshotTrustedMaterial(coCopy.TrustedMaterial)
+	if err := validateOfflineTrustedMaterial(snapshot, materialRequirements(&coCopy), coCopy.SigVerifier != nil); err != nil {
+		return nil, err
+	}
+
+	// A public-key verifier is itself an explicit, caller-provided anchor.
+	// Layer it on top of the frozen snapshot so it is equally per-call and
+	// cannot be influenced by shared state.
+	trustedMaterial := coCopy.wrapKeyMaterial(snapshot)
+
 	verifier, err := verify.NewVerifier(trustedMaterial, verifierOptions...)
 	if err != nil {
 		return nil, err

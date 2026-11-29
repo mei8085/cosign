@@ -799,8 +799,8 @@ func (e *rekorV2Entity) TlogEntries() ([]*tlog.Entry, error) {
 // TestVerifyNewBundleConcurrentNoDataRace guards against the data race where the
 // attestation verification fan-out shares one *CheckOpts across goroutines:
 // VerifyNewBundle -> rekorV2Bundle writes co.UseSignedTimestamps for a Rekor v2
-// bundle while sibling goroutines read it in co.verificationOptions(). Run with
-// -race; without VerifyNewBundle copying co, the detector fires.
+// bundle while sibling goroutines read it via verificationPolicyOptions(). Run
+// with -race; without VerifyNewBundle copying co, the detector fires.
 func TestVerifyNewBundleConcurrentNoDataRace(t *testing.T) {
 	virtualSigstore, err := ca.NewVirtualSigstore()
 	if err != nil {
