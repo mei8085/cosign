@@ -33,6 +33,7 @@ import (
 	"github.com/sigstore/cosign/v3/internal/test"
 	"github.com/sigstore/cosign/v3/internal/ui"
 	"github.com/sigstore/cosign/v3/pkg/cosign"
+	protocommon "github.com/sigstore/protobuf-specs/gen/pb-go/common/v1"
 	prototrustroot "github.com/sigstore/protobuf-specs/gen/pb-go/trustroot/v1"
 	"github.com/sigstore/sigstore-go/pkg/root"
 	"github.com/sigstore/sigstore/pkg/cryptoutils"
@@ -640,4 +641,86 @@ func TestRequireFulcioForCertificate(t *testing.T) {
 			assert.ErrorContains(t, err, tt.wantErrSubstr)
 		})
 	}
+}
+
+func TestGetKeypairAndTokenSigningAlgorithm(t *testing.T) {
+	tmpDir := t.TempDir()
+	ctx := context.Background()
+	keyFile, _, _, _, _, _ := generateCertificateFiles(t, tmpDir, pass("foo"))
+
+	t.Run("explicit compatible algorithm is honored", func(t *testing.T) {
+		ko := options.KeyOpts{
+			KeyRef:           keyFile,
+			PassFunc:         pass("foo"),
+			SigningAlgorithm: "ecdsa-sha2-256-nistp256",
+		}
+		keypair, _, _, _, err := GetKeypairAndToken(ctx, ko, "", "")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		defer keypair.(interface{ Close() }).Close()
+		if got := keypair.GetSigningAlgorithm(); got != protocommon.PublicKeyDetails_PKIX_ECDSA_P256_SHA_256 {
+			t.Errorf("expected signing algorithm PKIX_ECDSA_P256_SHA_256, got %v", got)
+		}
+		if got := keypair.GetHashAlgorithm(); got != protocommon.HashAlgorithm_SHA2_256 {
+			t.Errorf("expected hash algorithm SHA2_256, got %v", got)
+		}
+	})
+
+	t.Run("explicit incompatible algorithm is rejected", func(t *testing.T) {
+		ko := options.KeyOpts{
+			KeyRef:           keyFile,
+			PassFunc:         pass("foo"),
+			SigningAlgorithm: "ecdsa-sha2-384-nistp384",
+		}
+		keypair, _, _, _, err := GetKeypairAndToken(ctx, ko, "", "")
+		if err == nil {
+			if keypair != nil {
+				keypair.(interface{ Close() }).Close()
+			}
+			t.Fatalf("expected an error for incompatible signing algorithm, got none")
+		}
+		if !strings.Contains(err.Error(), "not compatible") {
+			t.Errorf("expected incompatibility error, got: %v", err)
+		}
+	})
+
+	t.Run("explicit algorithm with different key type is rejected", func(t *testing.T) {
+		ko := options.KeyOpts{
+			KeyRef:           keyFile,
+			PassFunc:         pass("foo"),
+			SigningAlgorithm: "rsa-sign-pkcs1-2048-sha256",
+		}
+		_, _, _, _, err := GetKeypairAndToken(ctx, ko, "", "")
+		if err == nil || !strings.Contains(err.Error(), "requires an RSA key") {
+			t.Errorf("expected RSA key requirement error, got: %v", err)
+		}
+	})
+
+	t.Run("empty algorithm uses the key default", func(t *testing.T) {
+		ko := options.KeyOpts{
+			KeyRef:   keyFile,
+			PassFunc: pass("foo"),
+		}
+		keypair, _, _, _, err := GetKeypairAndToken(ctx, ko, "", "")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		defer keypair.(interface{ Close() }).Close()
+		if got := keypair.GetSigningAlgorithm(); got != protocommon.PublicKeyDetails_PKIX_ECDSA_P256_SHA_256 {
+			t.Errorf("expected default signing algorithm PKIX_ECDSA_P256_SHA_256, got %v", got)
+		}
+	})
+
+	t.Run("invalid algorithm is rejected", func(t *testing.T) {
+		ko := options.KeyOpts{
+			KeyRef:           keyFile,
+			PassFunc:         pass("foo"),
+			SigningAlgorithm: "not-an-algorithm",
+		}
+		_, _, _, _, err := GetKeypairAndToken(ctx, ko, "", "")
+		if err == nil || !strings.Contains(err.Error(), "parsing signature algorithm") {
+			t.Errorf("expected parsing error, got: %v", err)
+		}
+	})
 }

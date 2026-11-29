@@ -356,3 +356,157 @@ func TestKMSKeypair_ED25519_Methods(t *testing.T) {
 		}
 	})
 }
+
+func mustAlgorithmDetails(t *testing.T, details protocommon.PublicKeyDetails) signature.AlgorithmDetails {
+	t.Helper()
+	algo, err := signature.GetAlgorithmDetails(details)
+	if err != nil {
+		t.Fatalf("failed to get algorithm details for %v: %v", details, err)
+	}
+	return algo
+}
+
+func TestNewSignerVerifierKeypairWithAlgorithm(t *testing.T) {
+	ecdsaP256Priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("failed to generate ecdsa P-256 key: %v", err)
+	}
+	ecdsaP384Priv, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatalf("failed to generate ecdsa P-384 key: %v", err)
+	}
+	rsa2048Priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("failed to generate rsa 2048 key: %v", err)
+	}
+	_, ed25519Priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("failed to generate ed25519 key: %v", err)
+	}
+
+	testCases := []struct {
+		name      string
+		pubKey    crypto.PublicKey
+		algo      signature.AlgorithmDetails
+		expectErr bool
+		errMsg    string
+	}{
+		{
+			name:   "ECDSA P-256 key with matching algorithm",
+			pubKey: &ecdsaP256Priv.PublicKey,
+			algo:   mustAlgorithmDetails(t, protocommon.PublicKeyDetails_PKIX_ECDSA_P256_SHA_256),
+		},
+		{
+			name:   "ECDSA P-384 key with matching algorithm",
+			pubKey: &ecdsaP384Priv.PublicKey,
+			algo:   mustAlgorithmDetails(t, protocommon.PublicKeyDetails_PKIX_ECDSA_P384_SHA_384),
+		},
+		{
+			name:      "ECDSA P-256 key with P-384 algorithm",
+			pubKey:    &ecdsaP256Priv.PublicKey,
+			algo:      mustAlgorithmDetails(t, protocommon.PublicKeyDetails_PKIX_ECDSA_P384_SHA_384),
+			expectErr: true,
+			errMsg:    "not compatible with the provided ECDSA key",
+		},
+		{
+			name:      "ECDSA key with RSA algorithm",
+			pubKey:    &ecdsaP256Priv.PublicKey,
+			algo:      mustAlgorithmDetails(t, protocommon.PublicKeyDetails_PKIX_RSA_PKCS1V15_2048_SHA256),
+			expectErr: true,
+			errMsg:    "requires an RSA key",
+		},
+		{
+			name:   "RSA 2048 key with matching algorithm",
+			pubKey: &rsa2048Priv.PublicKey,
+			algo:   mustAlgorithmDetails(t, protocommon.PublicKeyDetails_PKIX_RSA_PKCS1V15_2048_SHA256),
+		},
+		{
+			name:      "RSA 2048 key with 4096 algorithm",
+			pubKey:    &rsa2048Priv.PublicKey,
+			algo:      mustAlgorithmDetails(t, protocommon.PublicKeyDetails_PKIX_RSA_PKCS1V15_4096_SHA256),
+			expectErr: true,
+			errMsg:    "requires a 4096-bit RSA key",
+		},
+		{
+			name:      "RSA key with ECDSA algorithm",
+			pubKey:    &rsa2048Priv.PublicKey,
+			algo:      mustAlgorithmDetails(t, protocommon.PublicKeyDetails_PKIX_ECDSA_P256_SHA_256),
+			expectErr: true,
+			errMsg:    "requires an ECDSA key",
+		},
+		{
+			name:   "Ed25519 key with matching algorithm",
+			pubKey: ed25519Priv.Public(),
+			algo:   mustAlgorithmDetails(t, protocommon.PublicKeyDetails_PKIX_ED25519),
+		},
+		{
+			name:      "Ed25519 key with ECDSA algorithm",
+			pubKey:    ed25519Priv.Public(),
+			algo:      mustAlgorithmDetails(t, protocommon.PublicKeyDetails_PKIX_ECDSA_P256_SHA_256),
+			expectErr: true,
+			errMsg:    "requires an ECDSA key",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			sv := &mockSignerVerifier{pubKey: tc.pubKey}
+			kp, err := NewSignerVerifierKeypairWithAlgorithm(sv, tc.algo)
+			if tc.expectErr {
+				if err == nil {
+					t.Fatalf("expected an error, but got none")
+				}
+				if !strings.Contains(err.Error(), tc.errMsg) {
+					t.Errorf("expected error message to contain %q, got %q", tc.errMsg, err.Error())
+				}
+				if kp != nil {
+					t.Error("expected no keypair on failure, but got one")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if kp.GetSigningAlgorithm() != tc.algo.GetSignatureAlgorithm() {
+				t.Errorf("expected signing algorithm %v, got %v", tc.algo.GetSignatureAlgorithm(), kp.GetSigningAlgorithm())
+			}
+			if kp.GetHashAlgorithm() != tc.algo.GetProtoHashType() {
+				t.Errorf("expected hash algorithm %v, got %v", tc.algo.GetProtoHashType(), kp.GetHashAlgorithm())
+			}
+		})
+	}
+}
+
+func TestNewSignerVerifierKeypairWithAlgorithm_PublicKeyError(t *testing.T) {
+	sv := &mockSignerVerifier{pubKeyErr: errors.New("pubkey error")}
+	_, err := NewSignerVerifierKeypairWithAlgorithm(sv, mustAlgorithmDetails(t, protocommon.PublicKeyDetails_PKIX_ECDSA_P256_SHA_256))
+	if err == nil || !strings.Contains(err.Error(), "getting public key") {
+		t.Errorf("expected public key error, got %v", err)
+	}
+}
+
+// TestSignerVerifierKeypairWithAlgorithm_SignData verifies that the digest and
+// signer options used for signing follow the explicitly selected algorithm.
+func TestSignerVerifierKeypairWithAlgorithm_SignData(t *testing.T) {
+	ecdsaPriv, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatalf("failed to generate ecdsa key: %v", err)
+	}
+	sv := &mockSignerVerifier{pubKey: &ecdsaPriv.PublicKey}
+	kp, err := NewSignerVerifierKeypairWithAlgorithm(sv, mustAlgorithmDetails(t, protocommon.PublicKeyDetails_PKIX_ECDSA_P384_SHA_384))
+	if err != nil {
+		t.Fatalf("failed to create keypair: %v", err)
+	}
+
+	data := []byte("some data to sign")
+	_, digest, err := kp.SignData(context.Background(), data)
+	if err != nil {
+		t.Fatalf("SignData returned an error: %v", err)
+	}
+	if len(digest) != crypto.SHA384.Size() {
+		t.Errorf("expected a SHA-384 digest of length %d, got %d", crypto.SHA384.Size(), len(digest))
+	}
+	if sv.signerOpts == nil || sv.signerOpts.HashFunc() != crypto.SHA384 {
+		t.Errorf("expected underlying signer to be given crypto.SHA384 opts, got %v", sv.signerOpts)
+	}
+}

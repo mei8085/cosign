@@ -82,10 +82,32 @@ func GetKeypairAndToken(ctx context.Context, ko options.KeyOpts, cert, certChain
 	if err != nil {
 		return nil, nil, nil, "", fmt.Errorf("getting signer: %w", err)
 	}
-	keypair, err = key.NewSignerVerifierKeypair(sv, ko.DefaultLoadOptions)
-	if err != nil {
-		sv.Close()
-		return nil, nil, nil, "", fmt.Errorf("creating signerverifier keypair: %w", err)
+	if ko.SigningAlgorithm != "" {
+		// The user explicitly selected a signing algorithm. Honor it for the
+		// generated bundle instead of silently falling back to the key's
+		// default, and reject algorithms that are incompatible with the
+		// loaded key before any bundle is produced.
+		keyDetails, err := ParseSignatureAlgorithmFlag(ko.SigningAlgorithm)
+		if err != nil {
+			sv.Close()
+			return nil, nil, nil, "", fmt.Errorf("parsing signature algorithm: %w", err)
+		}
+		algo, err := signature.GetAlgorithmDetails(keyDetails)
+		if err != nil {
+			sv.Close()
+			return nil, nil, nil, "", fmt.Errorf("getting algorithm details: %w", err)
+		}
+		keypair, err = key.NewSignerVerifierKeypairWithAlgorithm(sv, algo)
+		if err != nil {
+			sv.Close()
+			return nil, nil, nil, "", fmt.Errorf("creating signerverifier keypair: %w", err)
+		}
+	} else {
+		keypair, err = key.NewSignerVerifierKeypair(sv, ko.DefaultLoadOptions)
+		if err != nil {
+			sv.Close()
+			return nil, nil, nil, "", fmt.Errorf("creating signerverifier keypair: %w", err)
+		}
 	}
 	certBytes := sv.Cert
 	chainBytes := sv.Chain

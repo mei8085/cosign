@@ -44,11 +44,83 @@ type SignerVerifierKeypair struct {
 }
 
 // NewSignerVerifierKeypair creates a new SignerVerifierKeypair from a SignerVerifier.
+// The keypair uses the default signing algorithm for the key.
 func NewSignerVerifierKeypair(sv signature.SignerVerifier, defaultLoadOptions *[]signature.LoadOption) (*SignerVerifierKeypair, error) {
 	pubKey, err := sv.PublicKey()
 	if err != nil {
 		return nil, fmt.Errorf("getting public key: %w", err)
 	}
+
+	algo, err := signature.GetDefaultAlgorithmDetails(pubKey, *cosign.GetDefaultLoadOptions(defaultLoadOptions)...)
+	if err != nil {
+		return nil, fmt.Errorf("getting default algorithm details: %w", err)
+	}
+
+	return newSignerVerifierKeypair(sv, pubKey, algo)
+}
+
+// NewSignerVerifierKeypairWithAlgorithm creates a new SignerVerifierKeypair
+// from a SignerVerifier that signs with the given algorithm details and
+// declares them in any produced bundle. It returns an error if the algorithm
+// is not compatible with the SignerVerifier's public key, so that an
+// explicitly requested algorithm is never silently replaced by another one.
+func NewSignerVerifierKeypairWithAlgorithm(sv signature.SignerVerifier, algo signature.AlgorithmDetails) (*SignerVerifierKeypair, error) {
+	pubKey, err := sv.PublicKey()
+	if err != nil {
+		return nil, fmt.Errorf("getting public key: %w", err)
+	}
+
+	if err := checkAlgorithmKeyCompatibility(pubKey, algo); err != nil {
+		return nil, err
+	}
+
+	return newSignerVerifierKeypair(sv, pubKey, algo)
+}
+
+// checkAlgorithmKeyCompatibility verifies that the given algorithm details
+// describe the given public key, i.e. that the key type and parameters (curve
+// or key size) match the ones required by the algorithm.
+func checkAlgorithmKeyCompatibility(pubKey crypto.PublicKey, algo signature.AlgorithmDetails) error {
+	algoName, err := signature.FormatSignatureAlgorithmFlag(algo.GetSignatureAlgorithm())
+	if err != nil {
+		algoName = algo.GetSignatureAlgorithm().String()
+	}
+	switch algo.GetKeyType() {
+	case signature.ECDSA:
+		ecdsaPub, ok := pubKey.(*ecdsa.PublicKey)
+		if !ok {
+			return fmt.Errorf("signing algorithm %q requires an ECDSA key, but the provided key is %T", algoName, pubKey)
+		}
+		curve, err := algo.GetECDSACurve()
+		if err != nil {
+			return fmt.Errorf("getting ECDSA curve for signing algorithm %q: %w", algoName, err)
+		}
+		if ecdsaPub.Curve != *curve {
+			return fmt.Errorf("signing algorithm %q is not compatible with the provided ECDSA key on curve %s", algoName, ecdsaPub.Curve.Params().Name)
+		}
+	case signature.RSA:
+		rsaPub, ok := pubKey.(*rsa.PublicKey)
+		if !ok {
+			return fmt.Errorf("signing algorithm %q requires an RSA key, but the provided key is %T", algoName, pubKey)
+		}
+		keySize, err := algo.GetRSAKeySize()
+		if err != nil {
+			return fmt.Errorf("getting RSA key size for signing algorithm %q: %w", algoName, err)
+		}
+		if rsaPub.Size()*8 != int(keySize) {
+			return fmt.Errorf("signing algorithm %q requires a %d-bit RSA key, but the provided key is %d-bit", algoName, int(keySize), rsaPub.Size()*8)
+		}
+	case signature.ED25519:
+		if _, ok := pubKey.(ed25519.PublicKey); !ok {
+			return fmt.Errorf("signing algorithm %q requires an Ed25519 key, but the provided key is %T", algoName, pubKey)
+		}
+	default:
+		return fmt.Errorf("unsupported key type for signing algorithm %q", algoName)
+	}
+	return nil
+}
+
+func newSignerVerifierKeypair(sv signature.SignerVerifier, pubKey crypto.PublicKey, algo signature.AlgorithmDetails) (*SignerVerifierKeypair, error) {
 	pubKeyBytes, err := x509.MarshalPKIXPublicKey(pubKey)
 	if err != nil {
 		return nil, fmt.Errorf("marshalling public key: %w", err)
@@ -66,11 +138,6 @@ func NewSignerVerifierKeypair(sv signature.SignerVerifier, defaultLoadOptions *[
 		keyAlg = "ED25519"
 	default:
 		return nil, errors.New("unsupported key type")
-	}
-
-	algo, err := signature.GetDefaultAlgorithmDetails(pubKey, *cosign.GetDefaultLoadOptions(defaultLoadOptions)...)
-	if err != nil {
-		return nil, fmt.Errorf("getting default algorithm details: %w", err)
 	}
 
 	return &SignerVerifierKeypair{

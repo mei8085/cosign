@@ -64,6 +64,8 @@ type KeyOpts struct {
 	DefaultLoadOptions *[]signature.LoadOption
 
 	// SigningAlgorithm is the AlgorithmDetails string representation used to
-	// sign/hash the payload.
+	// sign/hash the payload. An empty value means the default algorithm for
+	// the key is used. A non-empty value is an explicit user choice: it is
+	// rejected before signing if it is not compatible with the key.
 	SigningAlgorithm string
 }

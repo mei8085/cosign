@@ -74,6 +74,13 @@ func SignBlob() *cobra.Command {
 			return nil
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
+			// Only treat the signing algorithm as an explicit user choice when
+			// the flag was set. Otherwise leave it empty so that the default
+			// algorithm for the provided (or generated) key is used.
+			if !cmd.Flags().Changed("signing-algorithm") {
+				o.SigningAlgorithm = ""
+			}
+
 			oidcClientSecret, err := o.OIDC.ClientSecret()
 			if err != nil {
 				return err
