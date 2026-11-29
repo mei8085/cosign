@@ -29,7 +29,12 @@ type Fn func(context.Context, oci.SignedEntity) error
 
 // SignedEntity calls `fn` on the signed entity and each of its constituent entities
 // (`SignedImageIndex` or `SignedImage`) transitively.
-// Any errors returned by an `fn` are returned by `Walk`.
+// Each constituent entity is visited exactly once, keyed by its digest: entities that
+// are referenced more than once (e.g. a child image appearing multiple times in an
+// index) are only visited a single time.
+// Any errors returned by an `fn` are returned by `Walk`, wrapped with the digest of
+// the child being processed when the failure happens below the root, so the part of
+// the traversal that did not complete is identifiable.
 func SignedEntity(ctx context.Context, parent oci.SignedEntity, fn Fn) error {
 	_, err := mutate.Map(ctx, parent, func(ctx context.Context, se oci.SignedEntity) (oci.SignedEntity, error) {
 		if err := fn(ctx, se); err != nil {

@@ -20,6 +20,8 @@ import (
 	"errors"
 	"testing"
 
+	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/google/go-containerregistry/pkg/v1/empty"
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/random"
 	"github.com/sigstore/cosign/v3/pkg/oci"
@@ -84,4 +86,42 @@ func TestMapImageIndex(t *testing.T) {
 			t.Fatalf("Map called %d times, wanted 6", calls)
 		}
 	})
+}
+
+func TestWalkDuplicateChildren(t *testing.T) {
+	img, err := random.Image(300 /* bytes */, 3 /* layers */)
+	if err != nil {
+		t.Fatalf("random.Image() = %v", err)
+	}
+	child := signed.ImageIndex(mutate.AppendManifests(empty.Index, mutate.IndexAddendum{
+		Add: img,
+	}))
+	// The root index references the same child index (and transitively the
+	// same image) twice.
+	root := signed.ImageIndex(mutate.AppendManifests(empty.Index,
+		mutate.IndexAddendum{Add: child},
+		mutate.IndexAddendum{Add: child},
+	))
+
+	seen := map[string]int{}
+	err = SignedEntity(context.Background(), root, func(_ context.Context, se oci.SignedEntity) error {
+		d, err := se.(interface{ Digest() (v1.Hash, error) }).Digest()
+		if err != nil {
+			return err
+		}
+		seen[d.String()]++
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("SignedEntity() = %v", err)
+	}
+	// The root, the child index, and the image must each be visited exactly once.
+	if len(seen) != 3 {
+		t.Fatalf("visited %d unique entities, wanted 3", len(seen))
+	}
+	for d, n := range seen {
+		if n != 1 {
+			t.Errorf("entity %s visited %d times, wanted 1", d, n)
+		}
+	}
 }

@@ -20,6 +20,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/google/go-containerregistry/pkg/name"
 	intotov1 "github.com/in-toto/attestation/go/v1"
 	"github.com/sigstore/cosign/v3/cmd/cosign/cli/generate"
 	"github.com/sigstore/cosign/v3/cmd/cosign/cli/options"
@@ -46,6 +47,27 @@ func TestSignCmdLocalKeyAndSk(t *testing.T) {
 		if (errors.Is(err, &options.KeyParseError{}) == false) {
 			t.Fatal("expected KeyParseError")
 		}
+	}
+}
+
+func TestBundlePathForDigest(t *testing.T) {
+	repo, err := name.NewRepository("example.com/repo")
+	if err != nil {
+		t.Fatalf("NewRepository() = %v", err)
+	}
+	digest := repo.Digest("sha256:deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef")
+
+	got := bundlePathForDigest("bundle.json", digest)
+	want := "bundle.json-sha256-deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+	if got != want {
+		t.Errorf("bundlePathForDigest() = %q, wanted %q", got, want)
+	}
+
+	// Distinct digests must yield distinct paths, so that recursively signed
+	// artifacts never overwrite each other's bundle.
+	other := repo.Digest("sha256:baadf00dbaadf00dbaadf00dbaadf00dbaadf00dbaadf00dbaadf00dbaadf00d")
+	if bundlePathForDigest("bundle.json", other) == got {
+		t.Error("bundlePathForDigest() produced the same path for different digests")
 	}
 }
 

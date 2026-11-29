@@ -43,8 +43,34 @@ var ErrSkipChildren = errors.New("skip child entities")
 
 // Map calls `fn` on the signed entity and each of its constituent entities (`SignedImageIndex`
 // or `SignedImage`) transitively.
-// Any errors returned by an `fn` are returned by `Map`.
+// Each constituent entity is processed exactly once, keyed by its digest: when an index
+// references the same child more than once (directly or through nested indices), the child
+// is mapped a single time and every reference to it resolves to the same result, so repeated
+// references stay consistent.
+// Any errors returned by an `fn` are returned by `Map`. Errors encountered while processing
+// a child of an index are wrapped with the child's digest, so a failed traversal identifies
+// the part of the index that was not completed.
 func Map(ctx context.Context, parent oci.SignedEntity, fn Fn) (oci.SignedEntity, error) {
+	return mapEntity(ctx, parent, fn, make(map[childKey]mappedChild))
+}
+
+// childKey identifies a child entity within a traversal. The digest identifies the
+// content; the kind keeps the (pathological) case of one digest being declared with
+// both image and index media types from conflating the two resolutions.
+type childKey struct {
+	index  bool
+	digest v1.Hash
+}
+
+// mappedChild records the outcome of mapping a child entity, so that repeated
+// references to the same child digest resolve to the same mapped entity instead
+// of being processed (and potentially mutated) again.
+type mappedChild struct {
+	in  oci.SignedEntity // the resolved child entity
+	out oci.SignedEntity // the mapped result, nil if the child was filtered out
+}
+
+func mapEntity(ctx context.Context, parent oci.SignedEntity, fn Fn, seen map[childKey]mappedChild) (oci.SignedEntity, error) {
 	parent, err := fn(before(ctx), parent)
 	switch {
 	case errors.Is(err, ErrSkipChildren):
@@ -72,23 +98,30 @@ func Map(ctx context.Context, parent oci.SignedEntity, fn Fn) (oci.SignedEntity,
 	for _, desc := range im.Manifests {
 		switch desc.MediaType {
 		case types.OCIImageIndex, types.DockerManifestList:
-			x, err := sii.SignedImageIndex(desc.Digest)
-			if err != nil {
-				return nil, err
-			}
+			key := childKey{index: true, digest: desc.Digest}
+			child, ok := seen[key]
+			if !ok {
+				x, err := sii.SignedImageIndex(desc.Digest)
+				if err != nil {
+					return nil, fmt.Errorf("resolving child index %s: %w", desc.Digest, err)
+				}
 
-			se, err := Map(ctx, x, fn)
-			if err != nil {
-				return nil, err
-			} else if se == nil {
+				se, err := mapEntity(ctx, x, fn, seen)
+				if err != nil {
+					return nil, fmt.Errorf("mapping child index %s: %w", desc.Digest, err)
+				}
+				child = mappedChild{in: x, out: se}
+				seen[key] = child
+			}
+			if child.out == nil {
 				// If the function returns nil, it filters it.
 				changed = true
 				continue
 			}
 
-			changed = changed || (x != se)
+			changed = changed || (child.in != child.out)
 			adds = append(adds, IndexAddendum{
-				Add:         se.(oci.SignedImageIndex), // Must be an image index.
+				Add:         child.out.(oci.SignedImageIndex), // Must be an image index.
 				URLs:        desc.URLs,
 				MediaType:   desc.MediaType,
 				Annotations: desc.Annotations,
@@ -96,23 +129,30 @@ func Map(ctx context.Context, parent oci.SignedEntity, fn Fn) (oci.SignedEntity,
 			})
 
 		case types.OCIManifestSchema1, types.DockerManifestSchema2:
-			x, err := sii.SignedImage(desc.Digest)
-			if err != nil {
-				return nil, err
-			}
+			key := childKey{index: false, digest: desc.Digest}
+			child, ok := seen[key]
+			if !ok {
+				x, err := sii.SignedImage(desc.Digest)
+				if err != nil {
+					return nil, fmt.Errorf("resolving child image %s: %w", desc.Digest, err)
+				}
 
-			se, err := fn(ctx, x)
-			if err != nil {
-				return nil, err
-			} else if se == nil {
+				se, err := fn(ctx, x)
+				if err != nil {
+					return nil, fmt.Errorf("mapping child image %s: %w", desc.Digest, err)
+				}
+				child = mappedChild{in: x, out: se}
+				seen[key] = child
+			}
+			if child.out == nil {
 				// If the function returns nil, it filters it.
 				changed = true
 				continue
 			}
 
-			changed = changed || (x != se)
+			changed = changed || (child.in != child.out)
 			adds = append(adds, IndexAddendum{
-				Add:         se.(oci.SignedImage), // Must be an image
+				Add:         child.out.(oci.SignedImage), // Must be an image
 				URLs:        desc.URLs,
 				MediaType:   desc.MediaType,
 				Annotations: desc.Annotations,

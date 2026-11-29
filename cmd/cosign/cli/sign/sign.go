@@ -75,7 +75,7 @@ func SignCmd(ctx context.Context, ro *options.RootOptions, ko options.KeyOpts, s
 		if digest, ok := ref.(name.Digest); ok && !signOpts.Recursive {
 			err = signDigestBundle(ctx, digest, ko, signOpts, annotations, ociremoteOpts)
 			if err != nil {
-				return fmt.Errorf("signing digest: %w", err)
+				return fmt.Errorf("signing %s: %w", digest, err)
 			}
 			continue
 		}
@@ -94,7 +94,7 @@ func SignCmd(ctx context.Context, ro *options.RootOptions, ko options.KeyOpts, s
 			digest := ref.Context().Digest(d.String())
 			err = signDigestBundle(ctx, digest, ko, signOpts, annotations, ociremoteOpts)
 			if err != nil {
-				return fmt.Errorf("signing digest: %w", err)
+				return fmt.Errorf("signing %s: %w", digest, err)
 			}
 			return ErrDone
 		}); err != nil {
@@ -103,6 +103,14 @@ func SignCmd(ctx context.Context, ro *options.RootOptions, ko options.KeyOpts, s
 	}
 
 	return nil
+}
+
+// bundlePathForDigest returns a per-artifact variant of the provided bundle path
+// by suffixing it with the artifact's digest, e.g. "bundle.json" becomes
+// "bundle.json-sha256-deadbeef...". This is used during recursive signing so each
+// signed artifact's bundle is written to a distinct file.
+func bundlePathForDigest(path string, digest name.Digest) string {
+	return fmt.Sprintf("%s-%s", path, strings.Replace(digest.DigestStr(), ":", "-", 1))
 }
 
 func signDigestBundle(ctx context.Context, digest name.Digest, ko options.KeyOpts, signOpts options.SignOptions, annotations map[string]any, ociremoteOpts []ociremote.Option) error {
@@ -157,10 +165,18 @@ func signDigestBundle(ctx context.Context, digest name.Digest, ko options.KeyOpt
 	}
 
 	if signOpts.BundlePath != "" {
-		if err := os.WriteFile(signOpts.BundlePath, bundleBytes, 0600); err != nil {
+		bundlePath := signOpts.BundlePath
+		if signOpts.Recursive {
+			// Give each signed artifact its own bundle file, so that every
+			// bundle stays associated with the artifact it actually signs
+			// instead of each artifact in the walk overwriting the same file
+			// (leaving the file claiming another entity's signature).
+			bundlePath = bundlePathForDigest(bundlePath, digest)
+		}
+		if err := os.WriteFile(bundlePath, bundleBytes, 0600); err != nil {
 			return fmt.Errorf("create bundle file: %w", err)
 		}
-		ui.Infof(ctx, "Wrote bundle to file %s", signOpts.BundlePath)
+		ui.Infof(ctx, "Wrote bundle to file %s", bundlePath)
 	}
 
 	if signOpts.Upload {
