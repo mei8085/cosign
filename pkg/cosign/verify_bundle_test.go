@@ -316,7 +316,7 @@ func TestVerifyBundle(t *testing.T) {
 			wantErr:              true,
 		},
 		{
-			name: "invalid, multiple identities",
+			name: "valid, multiple identities, first group matches",
 			checkOpts: &CheckOpts{
 				Identities: []Identity{
 					{Issuer: issuer, Subject: identity},
@@ -328,7 +328,70 @@ func TestVerifyBundle(t *testing.T) {
 			},
 			artifactPolicyOption: verify.WithArtifact(bytes.NewReader(artifact)),
 			entity:               attestation,
+			wantErr:              false,
+		},
+		{
+			name: "valid, multiple identities, second group matches",
+			checkOpts: &CheckOpts{
+				Identities: []Identity{
+					{Issuer: "other issuer", Subject: "bar@example.com"},
+					{Issuer: issuer, Subject: identity},
+				},
+				IgnoreSCT:           true,
+				UseSignedTimestamps: true,
+				TrustedMaterial:     virtualSigstore,
+			},
+			artifactPolicyOption: verify.WithArtifact(bytes.NewReader(artifact)),
+			entity:               attestation,
+			wantErr:              false,
+		},
+		{
+			name: "invalid, multiple identities, no complete group matches",
+			checkOpts: &CheckOpts{
+				Identities: []Identity{
+					{Issuer: issuer, Subject: "bar@example.com"},
+					{Issuer: "other issuer", Subject: identity},
+				},
+				IgnoreSCT:           true,
+				UseSignedTimestamps: true,
+				TrustedMaterial:     virtualSigstore,
+			},
+			artifactPolicyOption: verify.WithArtifact(bytes.NewReader(artifact)),
+			entity:               attestation,
 			wantErr:              true,
+		},
+		{
+			name: "invalid, multiple identities must not combine conditions across groups",
+			// The cert has subject foo@example.com and issuer "example issuer".
+			// Each group only matches one half, so swapping subject and issuer
+			// between groups must not produce an acceptable identity.
+			checkOpts: &CheckOpts{
+				Identities: []Identity{
+					{Issuer: "other issuer", Subject: identity},
+					{Issuer: issuer, Subject: "bar@example.com"},
+				},
+				IgnoreSCT:           true,
+				UseSignedTimestamps: true,
+				TrustedMaterial:     virtualSigstore,
+			},
+			artifactPolicyOption: verify.WithArtifact(bytes.NewReader(artifact)),
+			entity:               attestation,
+			wantErr:              true,
+		},
+		{
+			name: "valid, multiple identities with regexp groups, one group matches",
+			checkOpts: &CheckOpts{
+				Identities: []Identity{
+					{IssuerRegExp: ".*not-my-issuer", SubjectRegExp: ".*@otherexample.com"},
+					{IssuerRegExp: ".*issuer", SubjectRegExp: ".*@example.com"},
+				},
+				IgnoreSCT:           true,
+				UseSignedTimestamps: true,
+				TrustedMaterial:     virtualSigstore,
+			},
+			artifactPolicyOption: verify.WithArtifact(bytes.NewReader(artifact)),
+			entity:               attestation,
+			wantErr:              false,
 		},
 		{
 			name: "require SCT, missing SCT",

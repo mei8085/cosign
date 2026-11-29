@@ -129,8 +129,11 @@ type CheckOpts struct {
 	// PayloadRef is a reference to the payload file. Applicable only if SignatureRef is set.
 	PayloadRef string
 
-	// Identities is an array of Identity (Subject, Issuer) matchers that have
-	// to be met for the signature to ve valid.
+	// Identities is an array of Identity (Subject, Issuer) matchers. Each
+	// Identity is a complete authorization group whose subject and issuer must
+	// both match the signing certificate. A signature is accepted if any one
+	// group is fully satisfied; conditions from different groups are never
+	// combined, and if no group matches, verification fails.
 	Identities []Identity
 
 	// Force offline verification of the signature
@@ -191,21 +194,6 @@ func (co *CheckOpts) verificationOptions() (trustedMaterial root.TrustedMaterial
 	policyOptions = make([]verify.PolicyOption, 0)
 
 	if len(co.Identities) > 0 {
-		var sanMatcher verify.SubjectAlternativeNameMatcher
-		var issuerMatcher verify.IssuerMatcher
-		if len(co.Identities) > 1 {
-			return nil, nil, nil, fmt.Errorf("unsupported: multiple identities are not supported at this time")
-		}
-		sanMatcher, err = verify.NewSANMatcher(co.Identities[0].Subject, co.Identities[0].SubjectRegExp)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-
-		issuerMatcher, err = verify.NewIssuerMatcher(co.Identities[0].Issuer, co.Identities[0].IssuerRegExp)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-
 		extensions := certificate.Extensions{
 			GithubWorkflowTrigger:    co.CertGithubWorkflowTrigger,
 			GithubWorkflowSHA:        co.CertGithubWorkflowSha,
@@ -214,11 +202,29 @@ func (co *CheckOpts) verificationOptions() (trustedMaterial root.TrustedMaterial
 			GithubWorkflowRef:        co.CertGithubWorkflowRef,
 		}
 
-		certificateIdentities, err := verify.NewCertificateIdentity(sanMatcher, issuerMatcher, extensions)
-		if err != nil {
-			return nil, nil, nil, err
+		// Each Identity is a self-contained authorization group: its subject
+		// (SAN) and OIDC issuer must both match the same certificate. Every
+		// group is registered as its own CertificateIdentity policy option, so
+		// the signature is accepted when ANY complete group is satisfied.
+		// Conditions from different groups are never combined into a new
+		// acceptable identity, and if no group matches, verification fails.
+		for _, identity := range co.Identities {
+			sanMatcher, err := verify.NewSANMatcher(identity.Subject, identity.SubjectRegExp)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+
+			issuerMatcher, err := verify.NewIssuerMatcher(identity.Issuer, identity.IssuerRegExp)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+
+			certificateIdentity, err := verify.NewCertificateIdentity(sanMatcher, issuerMatcher, extensions)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			policyOptions = append(policyOptions, verify.WithCertificateIdentity(certificateIdentity))
 		}
-		policyOptions = []verify.PolicyOption{verify.WithCertificateIdentity(certificateIdentities)}
 	}
 
 	// Wrap TrustedMaterial
@@ -270,7 +276,11 @@ func (co *CheckOpts) verificationOptions() (trustedMaterial root.TrustedMaterial
 }
 
 // CheckCertificatePolicy checks that the certificate subject and issuer match
-// the expected values.
+// the expected values. Each entry in co.Identities is an authorization group
+// whose subject and issuer must both match the same certificate; the check
+// succeeds when any one complete group is satisfied. Conditions from
+// different groups are never combined, and if no group matches, the check
+// fails.
 func CheckCertificatePolicy(cert *x509.Certificate, co *CheckOpts) error {
 	ce := CertExtensions{Cert: cert}
 
